@@ -6,30 +6,26 @@ from pydantic import BaseModel
 from google import genai
 from google.genai import types
 from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import MarketOrderRequest
-from alpaca.trading.enums import OrderSide, TimeInForce
+from alpaca.trading.requests import MarketOrderRequest, TakeProfitRequest, StopLossRequest, GetOrdersRequest
+from alpaca.trading.enums import OrderSide, TimeInForce, OrderClass, QueryOrderStatus
 
-# --- 1. PARAMÈTRES DU PORTEFEUILLE VIRTUEL (50 VALEURS US LIQUIDES) ---
+# --- 1. PARAMÈTRES DU PORTEFEUILLE STRATÈGE ---
 ACTIONS_AUTORISEES = [
-    # ETF majeurs
-    "SPY", "QQQ", "IWM", "DIA", "SMH", "XLF", "XLE", "XLK",
-    # Tech & IA
+    "SPY", "QQQ", "IWM", "SMH", "XLF", "XLE", "XLK",
     "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD",
-    "AVGO", "NFLX", "CRM", "ADBE", "ORCL", "QCOM", "INTC", "MU", "PLTR", "UBER",
-    # Finance & Paiements
-    "JPM", "BAC", "GS", "V", "MA", "PYPL", "COIN",
-    # Santé & Pharma
-    "UNH", "LLY", "JNJ", "PFE", "ABBV", "MRK",
-    # Consommation & Distribution
-    "WMT", "COST", "HD", "MCD", "NKE", "SBUX", "KO", "PEP",
-    # Industrie & Énergie
+    "AVGO", "NFLX", "CRM", "ADBE", "ORCL", "QCOM", "MU", "PLTR", "UBER",
+    "JPM", "BAC", "GS", "V", "MA", "COIN",
+    "UNH", "LLY", "JNJ", "ABBV", "MRK",
+    "WMT", "COST", "HD", "MCD", "NKE", "KO",
     "XOM", "CVX", "BA", "CAT"
 ]
 
 MONTANT_MAX_PAR_ORDRE = 2000.0
-EXPOSITION_MAX_TOTALE = 50000.0  # Plafond global porté à 50 000 $ pour diversifier
+EXPOSITION_MAX_TOTALE = 50000.0
+TAKE_PROFIT_PCT = 0.04  # Vente auto à +4%
+STOP_LOSS_PCT = 0.02    # Sécurité auto à -2%
 
-# --- 2. CONNEXION AU COMPTE DE SIMULATION ALPACA ---
+# --- 2. CONNEXION ALPACA & MÉMOIRE DES ORDRES ---
 trading_client = TradingClient(
     os.environ["ALPACA_API_KEY"],
     os.environ["ALPACA_SECRET_KEY"],
@@ -45,30 +41,71 @@ compte = trading_client.get_account()
 cash_disponible = float(compte.cash)
 positions = trading_client.get_all_positions()
 valeur_investie = sum(float(p.market_value) for p in positions)
-portefeuille_str = ", ".join(
-    [f"{p.symbol}: {round(float(p.market_value), 2)}$ (gain/perte: {round(float(p.unrealized_plpc)*100, 2)}%)" for p in positions]
-) or "Aucune position (100% cash)"
 
-# --- 3. RÉCUPÉRATION GROUPÉE DES 50 COURS EN DIRECT (RAPIDE) ---
-data_15m = yf.download(ACTIONS_AUTORISEES, period="1d", interval="15m", group_by="ticker", progress=False)
-data_5d = yf.download(ACTIONS_AUTORISEES, period="5d", interval="1d", group_by="ticker", progress=False)
+portefeuille_str = ", ".join(
+    [f"{p.symbol}: {round(float(p.market_value), 2)}$ (P&L: {round(float(p.unrealized_plpc)*100, 2)}%)" for p in positions]
+) or "Aucune position"
+
+# Récupère les 5 derniers ordres pour donner une mémoire à l'IA
+derniers_ordres = trading_client.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.ALL, limit=5))
+historique_ordres_str = ", ".join(
+    [f"{o.side.name} {o.symbol} ({o.status.name})" for o in derniers_ordres]
+) or "Aucun ordre récent"
+
+# --- 3. CALCUL DES INDICATEURS TECHNIQUES (RSI, SMA, VOLUME) ---
+def calculer_rsi(series, periode=14):
+    delta = series.diff()
+    gain = delta.clip(lower=0).rolling(window=periode).mean()
+    perte = (-delta.clip(upper=0)).rolling(window=periode).mean()
+    rs = gain / perte
+    return 100 - (100 / (1 + rs))
+
+data_15m = yf.download(ACTIONS_AUTORISEES, period="5d", interval="15m", group_by="ticker", progress=False)
 
 donnees_marche = ""
+actions_actives = []
+
 for symbole in ACTIONS_AUTORISEES:
     try:
-        hist_jour = data_15m[symbole].dropna()
-        hist_5j = data_5d[symbole].dropna()
-        if len(hist_jour) >= 2 and len(hist_5j) >= 2:
-            prix_actuel = round(float(hist_jour["Close"].iloc[-1]), 2)
-            prix_ouv = round(float(hist_jour["Open"].iloc[0]), 2)
-            var_jour = round(((prix_actuel - prix_ouv) / prix_ouv) * 100, 2)
-            var_15m = round(((prix_actuel - float(hist_jour["Close"].iloc[-2])) / float(hist_jour["Close"].iloc[-2])) * 100, 2)
-            var_5j = round(((prix_actuel - float(hist_5j["Close"].iloc[0])) / float(hist_5j["Close"].iloc[0])) * 100, 2)
-            donnees_marche += f"- {symbole}: {prix_actuel}$ (15m: {var_15m}%, Jour: {var_jour}%, 5j: {var_5j}%)\n"
+        df = data_15m[symbole].dropna()
+        if len(df) >= 50:
+            prix = float(df["Close"].iloc[-1])
+            prix_prev_15m = float(df["Close"].iloc[-2])
+            var_15m = round(((prix - prix_prev_15m) / prix_prev_15m) * 100, 2)
+            
+            # Moyennes mobiles & RSI sur bougies 15m
+            sma20 = float(df["Close"].rolling(20).mean().iloc[-1])
+            sma50 = float(df["Close"].rolling(50).mean().iloc[-1])
+            rsi14 = round(float(calculer_rsi(df["Close"]).iloc[-1]), 1)
+            
+            # Volume relatif (volume actuel vs moyenne des 20 dernières bougies)
+            vol_moyen = float(df["Volume"].rolling(20).mean().iloc[-1])
+            vol_ratio = round(float(df["Volume"].iloc[-1]) / vol_moyen, 2) if vol_moyen > 0 else 1.0
+            
+            tendance = "HAUSSIÈRE" if prix > sma20 > sma50 else ("BAISSIÈRE" if prix < sma20 < sma50 else "NEUTRE")
+            
+            donnees_marche += (
+                f"- {symbole}: {round(prix, 2)}$ | 15m: {var_15m}% | RSI: {rsi14} | "
+                f"Tendance: {tendance} (SMA20: {round(sma20, 2)}) | Vol: {vol_ratio}x\n"
+            )
+            if abs(var_15m) >= 0.4 or rsi14 < 35 or rsi14 > 70:
+                actions_actives.append((abs(var_15m), symbole))
     except Exception:
         continue
 
-# --- 4. DÉCISION DE GEMINI ---
+# Récupère les actualités des 3 actions qui bougent le plus en ce moment
+actions_actives.sort(reverse=True)
+actus_str = ""
+for _, sym in actions_actives[:3]:
+    try:
+        news = yf.Ticker(sym).news[:2]
+        titres = [n.get("title", "") for n in news if n.get("title")]
+        if titres:
+            actus_str += f"- {sym} : {' / '.join(titres)}\n"
+    except Exception:
+        continue
+
+# --- 4. ANALYSE STRATÉGIQUE PAR GEMINI ---
 class OrdreBourse(BaseModel):
     decision: str   # "BUY", "SELL" ou "HOLD"
     symbole: str
@@ -81,19 +118,27 @@ client_ia = genai.Client(
 )
 
 prompt = f"""
-État de mon portefeuille virtuel :
+PORTEFEUILLE ACTUEL :
 - Cash disponible : {round(cash_disponible, 2)} $
-- Capital actuellement investi : {round(valeur_investie, 2)} $ (Plafond autorisé : {EXPOSITION_MAX_TOTALE} $)
+- Capital investi : {round(valeur_investie, 2)} $ / {EXPOSITION_MAX_TOTALE} $ max
 - Positions détenues : {portefeuille_str}
+- Mémoire des 5 derniers ordres : {historique_ordres_str}
 
-Données de marché en direct sur 50 actions/ETF US :
+ACTUALITÉS CHAUDES DU MOMENT :
+{actus_str or "Aucune actualité majeure détectée."}
+
+INDICATEURS TECHNIQUES EN DIRECT (Bougies 15 min) :
 {donnees_marche}
 
-Ta mission : Tu es un trader actif chargé de déployer ce capital sur les meilleures opportunités parmi ces 50 titres.
-Règles d'action :
-1. ACHAT (BUY, entre 1000 $ et {MONTANT_MAX_PAR_ORDRE} $) : Tant que le capital investi est inférieur à {EXPOSITION_MAX_TOTALE} $, repère la meilleure opportunité parmi les 50 titres (soit un fort momentum haussier sur 15m/Jour, soit un léger repli technique de -0.5% à -3% sur une valeur solide). Privilégie la diversification entre différents secteurs (Tech, Finance, Santé, Consommation, Énergie) et évite de dépasser 4 000 $ sur une même action.
-2. VENTE (SELL) : Si une position détenue affiche un gain de +2% ou plus, ou décroche nettement, vends-la pour sécuriser les gains ou limiter la perte.
-3. ATTENTE (HOLD) : Uniquement si le plafond de {EXPOSITION_MAX_TOTALE} $ est atteint ou si aucune des 50 actions ne présente de mouvement exploitable.
+STRATÉGIE DE TRADING QUANTITATIF :
+1. ACHAT (decision = "BUY", montant_usd entre 1000 et {MONTANT_MAX_PAR_ORDRE}) :
+   - Cherche une action avec une tendance HAUSSIÈRE (Prix > SMA20 > SMA50), un RSI sain (entre 40 et 65) et un volume soutenu (Vol > 1.2x), OU un rebond technique sur une valeur solide survendue (RSI < 32).
+   - Évite d'acheter si le RSI dépasse 72 (surchauffe) ou si l'action est déjà dans tes 2 derniers ordres récents.
+   - Ne dépasse pas 4 000 $ sur une même action et ne mets JAMAIS HOLD si tu identifies un signal valide et que le plafond de {EXPOSITION_MAX_TOTALE} $ n'est pas atteint.
+2. VENTE MANUELLE (decision = "SELL") :
+   - Uniquement si une position détenue casse nettement sa SMA20 à la baisse avec un RSI faible (< 35) ou suite à une mauvaise actualité. (Note : chaque achat dispose déjà d'un Take-Profit auto à +4% et d'un Stop-Loss auto à -2%).
+3. ATTENTE (decision = "HOLD") :
+   - Si le plafond de {EXPOSITION_MAX_TOTALE} $ est atteint ou si aucun titre ne remplit les critères techniques.
 """
 
 modeles_disponibles = [
@@ -113,10 +158,10 @@ for modele in modeles_disponibles:
             model=modele,
             contents=prompt,
             config=types.GenerateContentConfig(
-                system_instruction="Tu es un gérant de portefeuille dynamique et diversifié. Tu analyses 50 valeurs américaines et saisis activement les meilleures opportunités sectorielles.",
+                system_instruction="Tu es un gérant quantitatif discipliné. Tu croises le RSI, les moyennes mobiles (SMA20/50), les volumes et les actualités pour prendre des décisions chirurgicales.",
                 response_mime_type="application/json",
                 response_schema=OrdreBourse,
-                temperature=0.4,
+                temperature=0.2,
             ),
         )
         modele_utilise = modele
@@ -132,41 +177,68 @@ if reponse is None:
 ordre = OrdreBourse.model_validate_json(reponse.text)
 statut_execution = None
 
-# --- 5. EXÉCUTION DE L'ORDRE VIRTUEL ---
+# --- 5. EXÉCUTION AVEC BRACKET ORDER (STOP-LOSS & TAKE-PROFIT AUTO) ---
 if ordre.symbole in ACTIONS_AUTORISEES:
     if ordre.decision == "BUY":
         montant_securise = min(ordre.montant_usd, MONTANT_MAX_PAR_ORDRE)
         if valeur_investie + montant_securise > EXPOSITION_MAX_TOTALE:
             statut_execution = f"⚠️ Achat bloqué : plafond global de {EXPOSITION_MAX_TOTALE} $ atteint."
         elif cash_disponible >= montant_securise and montant_securise >= 1.0:
-            requete_achat = MarketOrderRequest(
-                symbol=ordre.symbole,
-                notional=round(montant_securise, 2),
-                side=OrderSide.BUY,
-                time_in_force=TimeInForce.DAY
-            )
-            trading_client.submit_order(order_data=requete_achat)
-            statut_execution = f"✅ ACHAT : {montant_securise} $ sur {ordre.symbole}"
+            # Récupère le dernier prix pour calculer le nombre d'actions entières ou fractionnées
+            dernier_prix = float(data_15m[ordre.symbole]["Close"].dropna().iloc[-1])
+            qte_entier = int(montant_securise // dernier_prix)
+            
+            if qte_entier >= 1:
+                # Ordre encadré (Bracket) : protection Stop-Loss -2% et Take-Profit +4% gérée par Alpaca
+                tp_prix = round(dernier_prix * (1 + TAKE_PROFIT_PCT), 2)
+                sl_prix = round(dernier_prix * (1 - STOP_LOSS_PCT), 2)
+                requete_achat = MarketOrderRequest(
+                    symbol=ordre.symbole,
+                    qty=qte_entier,
+                    side=OrderSide.BUY,
+                    time_in_force=TimeInForce.GTC,
+                    order_class=OrderClass.BRACKET,
+                    take_profit=TakeProfitRequest(limit_price=tp_prix),
+                    stop_loss=StopLossRequest(stop_price=sl_prix)
+                )
+                trading_client.submit_order(order_data=requete_achat)
+                statut_execution = (
+                    f"✅ ACHAT STRATÈGE : {qte_entier} x {ordre.symbole} (~{round(qte_entier*dernier_prix, 2)}$)\n"
+                    f"🎯 Take-Profit : {tp_prix}$ (+4%) | 🛡️ Stop-Loss : {sl_prix}$ (-2%)"
+                )
+            else:
+                # Si l'action coûte plus de 2000$ (ex: action très chère), achat fractionné classique
+                requete_achat = MarketOrderRequest(
+                    symbol=ordre.symbole,
+                    notional=round(montant_securise, 2),
+                    side=OrderSide.BUY,
+                    time_in_force=TimeInForce.DAY
+                )
+                trading_client.submit_order(order_data=requete_achat)
+                statut_execution = f"✅ ACHAT FRACTIONNÉ : {montant_securise}$ sur {ordre.symbole}"
 
     elif ordre.decision == "SELL":
         actions_detenues = [p.symbol for p in positions]
         if ordre.symbole in actions_detenues:
+            # Annule d'abord les ordres Stop/Limit liés à cette position avant de vendre
+            trading_client.cancel_orders()
+            time.sleep(1)
             trading_client.close_position(ordre.symbole)
-            statut_execution = f"✅ VENTE TOTALE : {ordre.symbole}"
+            statut_execution = f"✅ VENTE MANUELLE : {ordre.symbole}"
 
-# --- 6. ENVOI SYSTÉMATIQUE SUR TELEGRAM TOUTES LES 15 MIN ---
+# --- 6. RAPPORT DÉTAILLÉ SUR TELEGRAM ---
 if statut_execution:
-    entete = "⚡ ALERTE TRADING EN DIRECT"
+    entete = "⚡ ALERTE TRADING STRATÈGE"
     detail_action = f"{statut_execution}\nInvesti : {round(valeur_investie, 2)} $ / {EXPOSITION_MAX_TOTALE} $"
 else:
-    entete = f"⏸️ POINT MARCHÉ (HOLD - {ordre.symbole})"
+    entete = f"⏸️ ANALYSE MARCHÉ (HOLD - {ordre.symbole})"
     detail_action = f"Aucune opération exécutée\nInvesti : {round(valeur_investie, 2)} $ / {EXPOSITION_MAX_TOTALE} $"
 
 message = (
     f"{entete}\n"
     f"Modèle : {modele_utilise}\n"
     f"{detail_action}\n\n"
-    f"Justification : {ordre.justification}"
+    f"Stratégie : {ordre.justification}"
 )
 
 url_tg = f"https://api.telegram.org/bot{os.environ['TELEGRAM_TOKEN']}/sendMessage"
