@@ -46,7 +46,6 @@ portefeuille_str = ", ".join(
     [f"{p.symbol}: {round(float(p.market_value), 2)}$ (P&L: {round(float(p.unrealized_plpc)*100, 2)}%)" for p in positions]
 ) or "Aucune position"
 
-# Récupère les 5 derniers ordres pour donner une mémoire à l'IA
 derniers_ordres = trading_client.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.ALL, limit=5))
 historique_ordres_str = ", ".join(
     [f"{o.side.name} {o.symbol} ({o.status.name})" for o in derniers_ordres]
@@ -73,12 +72,10 @@ for symbole in ACTIONS_AUTORISEES:
             prix_prev_15m = float(df["Close"].iloc[-2])
             var_15m = round(((prix - prix_prev_15m) / prix_prev_15m) * 100, 2)
             
-            # Moyennes mobiles & RSI sur bougies 15m
             sma20 = float(df["Close"].rolling(20).mean().iloc[-1])
             sma50 = float(df["Close"].rolling(50).mean().iloc[-1])
             rsi14 = round(float(calculer_rsi(df["Close"]).iloc[-1]), 1)
             
-            # Volume relatif (volume actuel vs moyenne des 20 dernières bougies)
             vol_moyen = float(df["Volume"].rolling(20).mean().iloc[-1])
             vol_ratio = round(float(df["Volume"].iloc[-1]) / vol_moyen, 2) if vol_moyen > 0 else 1.0
             
@@ -93,7 +90,6 @@ for symbole in ACTIONS_AUTORISEES:
     except Exception:
         continue
 
-# Récupère les actualités des 3 actions qui bougent le plus en ce moment
 actions_actives.sort(reverse=True)
 actus_str = ""
 for _, sym in actions_actives[:3]:
@@ -138,7 +134,7 @@ STRATÉGIE DE TRADING QUANTITATIF :
 2. VENTE MANUELLE (decision = "SELL") :
    - Uniquement si une position détenue casse nettement sa SMA20 à la baisse avec un RSI faible (< 35) ou suite à une mauvaise actualité. (Note : chaque achat dispose déjà d'un Take-Profit auto à +4% et d'un Stop-Loss auto à -2%).
 3. ATTENTE (decision = "HOLD") :
-   - Si le plafond de {EXPOSITION_MAX_TOTALE} $ est atteint ou si aucun titre ne remplit les critères techniques.
+   - Si le plafond de {EXPOSITION_MAX_TOTALE} $ est atteint ou si aucune des 50 actions ne présente de mouvement exploitable.
 """
 
 modeles_disponibles = [
@@ -184,12 +180,10 @@ if ordre.symbole in ACTIONS_AUTORISEES:
         if valeur_investie + montant_securise > EXPOSITION_MAX_TOTALE:
             statut_execution = f"⚠️ Achat bloqué : plafond global de {EXPOSITION_MAX_TOTALE} $ atteint."
         elif cash_disponible >= montant_securise and montant_securise >= 1.0:
-            # Récupère le dernier prix pour calculer le nombre d'actions entières ou fractionnées
             dernier_prix = float(data_15m[ordre.symbole]["Close"].dropna().iloc[-1])
             qte_entier = int(montant_securise // dernier_prix)
             
             if qte_entier >= 1:
-                # Ordre encadré (Bracket) : protection Stop-Loss -2% et Take-Profit +4% gérée par Alpaca
                 tp_prix = round(dernier_prix * (1 + TAKE_PROFIT_PCT), 2)
                 sl_prix = round(dernier_prix * (1 - STOP_LOSS_PCT), 2)
                 requete_achat = MarketOrderRequest(
@@ -207,7 +201,6 @@ if ordre.symbole in ACTIONS_AUTORISEES:
                     f"🎯 Take-Profit : {tp_prix}$ (+4%) | 🛡️ Stop-Loss : {sl_prix}$ (-2%)"
                 )
             else:
-                # Si l'action coûte plus de 2000$ (ex: action très chère), achat fractionné classique
                 requete_achat = MarketOrderRequest(
                     symbol=ordre.symbole,
                     notional=round(montant_securise, 2),
@@ -220,24 +213,48 @@ if ordre.symbole in ACTIONS_AUTORISEES:
     elif ordre.decision == "SELL":
         actions_detenues = [p.symbol for p in positions]
         if ordre.symbole in actions_detenues:
-            # Annule d'abord les ordres Stop/Limit liés à cette position avant de vendre
             trading_client.cancel_orders()
             time.sleep(1)
             trading_client.close_position(ordre.symbole)
             statut_execution = f"✅ VENTE MANUELLE : {ordre.symbole}"
 
-# --- 6. RAPPORT DÉTAILLÉ SUR TELEGRAM ---
+# --- 6. ACTUALISATION DU PORTEFEUILLE & RAPPORT TELEGRAM ---
+if statut_execution and statut_execution.startswith("✅"):
+    time.sleep(2)  # Laisse le temps à Alpaca d'exécuter l'ordre au marché
+
+positions_ajour = trading_client.get_all_positions()
+valeur_investie_ajour = sum(float(p.market_value) for p in positions_ajour)
+gain_total_usd = sum(float(p.unrealized_pl) for p in positions_ajour)
+
+if positions_ajour:
+    lignes_positions = []
+    for p in positions_ajour:
+        val = round(float(p.market_value), 2)
+        pl_usd = round(float(p.unrealized_pl), 2)
+        pl_pct = round(float(p.unrealized_plpc) * 100, 2)
+        icone = "🟢" if pl_usd >= 0 else "🔴"
+        signe = "+" if pl_usd >= 0 else ""
+        lignes_positions.append(f"{icone} {p.symbol} : {val}$ ({signe}{pl_pct}% / {signe}{pl_usd}$)")
+    signe_tot = "+" if gain_total_usd >= 0 else ""
+    bloc_portefeuille = (
+        f"📊 MON PORTEFEUILLE ({round(valeur_investie_ajour, 2)}$ / {EXPOSITION_MAX_TOTALE}$ | P&L: {signe_tot}{round(gain_total_usd, 2)}$) :\n"
+        + "\n".join(lignes_positions)
+    )
+else:
+    bloc_portefeuille = f"📊 MON PORTEFEUILLE : Aucune action détenue (0$ / {EXPOSITION_MAX_TOTALE}$)"
+
 if statut_execution:
     entete = "⚡ ALERTE TRADING STRATÈGE"
-    detail_action = f"{statut_execution}\nInvesti : {round(valeur_investie, 2)} $ / {EXPOSITION_MAX_TOTALE} $"
+    detail_action = statut_execution
 else:
     entete = f"⏸️ ANALYSE MARCHÉ (HOLD - {ordre.symbole})"
-    detail_action = f"Aucune opération exécutée\nInvesti : {round(valeur_investie, 2)} $ / {EXPOSITION_MAX_TOTALE} $"
+    detail_action = "Aucune opération exécutée"
 
 message = (
     f"{entete}\n"
     f"Modèle : {modele_utilise}\n"
     f"{detail_action}\n\n"
+    f"{bloc_portefeuille}\n\n"
     f"Stratégie : {ordre.justification}"
 )
 
